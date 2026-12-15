@@ -6,6 +6,8 @@ let fanServiceName = "com.tauon.menustat.fans"
 @objc protocol FanServiceProtocol {
     func setMode(_ mode: String, reply: @escaping (String?, String?) -> Void)
     func status(reply: @escaping (String?, String?) -> Void)
+    // One outstanding reply per client; it completes only when names change.
+    func networkNames(after revision: UInt64, reply: @escaping (UInt64, [String: String]?, String?) -> Void)
 }
 
 // The app and its launchd helper run the same signed executable, through
@@ -39,17 +41,25 @@ final class FanServiceSession: NSObject, FanServiceProtocol {
     func status(reply: @escaping (String?, String?) -> Void) {
         service.perform(owner: id, selected: nil, reply: reply)
     }
+
+    func networkNames(after revision: UInt64, reply: @escaping (UInt64, [String: String]?, String?) -> Void) {
+        service.networkNames(owner: id, after: revision, reply: reply)
+    }
 }
 
 final class FanService: NSObject, NSXPCListenerDelegate {
     private let hardware: FanHardware
     private let requirement: String
-    private let queue = DispatchQueue(label: "menustat.fan-helper", qos: .utility)
+    private let queue = DispatchQueue(label: "menustat.fan-helper", qos: .utility, autoreleaseFrequency: .workItem)
     private let watchdog: DispatchSourceTimer
     private var owner: UUID?
     private var lastContact = 0.0
     private let ownershipURL: URL
     private let leaseDuration: TimeInterval
+    private lazy var hostNames = NetHostNames(queue: queue)
+    private var nameRevision: UInt64 = 1
+    private var nameClients = Set<UUID>()
+    private var nameReplies: [UUID: (UInt64, [String: String]?, String?) -> Void] = [:]
 
     init(hardware: FanHardware, requirement: String,
          ownershipURL: URL = URL(fileURLWithPath: "/var/run/com.tauon.menustat.fans.owned"),
@@ -74,10 +84,44 @@ final class FanService: NSObject, NSXPCListenerDelegate {
             guard let self = self else { return }
             self.queue.async {
                 if self.owner == session.id { self.returnToAuto() }
+                self.nameReplies.removeValue(forKey: session.id)
+                self.nameClients.remove(session.id)
+                if self.nameClients.isEmpty { self.hostNames.stop(); self.nameRevision &+= 1 }
             }
         }
         connection.resume()
         return true
+    }
+
+    func networkNames(owner client: UUID, after revision: UInt64,
+                      reply: @escaping (UInt64, [String: String]?, String?) -> Void) {
+        queue.async { [self] in
+            guard self.nameClients.contains(client) || self.nameClients.count < 8 else {
+                reply(self.nameRevision, nil, "Too many network name clients.")
+                return
+            }
+            if self.nameClients.isEmpty {
+                self.hostNames.changedHandler = { [weak self] in
+                    guard let self else { return }
+                    self.nameRevision &+= 1
+                    let replies = self.nameReplies
+                    self.nameReplies.removeAll(keepingCapacity: true)
+                    let names = self.hostNames.names
+                    for reply in replies.values { reply(self.nameRevision, names, nil) }
+                }
+                guard self.hostNames.start() else {
+                    reply(self.nameRevision, nil, "Connection names are unavailable.")
+                    return
+                }
+            }
+            self.nameClients.insert(client)
+            if revision != self.nameRevision { reply(self.nameRevision, self.hostNames.names, nil) }
+            else {
+                if let previous = self.nameReplies.updateValue(reply, forKey: client) {
+                    previous(self.nameRevision, nil, "A name request is already pending.")
+                }
+            }
+        }
     }
 
     func perform(owner client: UUID, selected: String?, reply: @escaping (String?, String?) -> Void) {
@@ -171,5 +215,85 @@ final class FanService: NSObject, NSXPCListenerDelegate {
             NSLog("menustat fan helper: %@", error.localizedDescription)
             exit(1)
         }
+    }
+}
+
+// Independent of fan-control ownership. Idle uses one pending XPC reply and no
+// timer, polling, DNS query or helper process. Disconnect closes the observer.
+final class NetworkNameClient {
+    private let queue: DispatchQueue
+    private var connection: NSXPCConnection?
+    private var generation: UInt64 = 0
+    private var retryAfter: TimeInterval = 0
+    var update: (([String: String]) -> Void)?
+    var failure: ((String) -> Void)?
+
+    init(queue: DispatchQueue) { self.queue = queue }
+    deinit { connection?.invalidate() }
+
+    func start() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard connection == nil, now >= retryAfter else { return }
+        retryAfter = now + 30
+        guard let requirement = try? fanCodeRequirement() else { return }
+        generation &+= 1
+        let session = generation
+        let connection = NSXPCConnection(machServiceName: fanServiceName, options: .privileged)
+        connection.setCodeSigningRequirement(requirement)
+        connection.remoteObjectInterface = NSXPCInterface(with: FanServiceProtocol.self)
+        connection.invalidationHandler = { [weak self] in
+            guard let self else { return }
+            self.queue.async { if self.generation == session { self.stop() } }
+        }
+        connection.interruptionHandler = { [weak connection] in connection?.invalidate() }
+        self.connection = connection
+        connection.resume()
+        request(after: 0, session: session)
+    }
+
+    func stop() {
+        generation &+= 1
+        let old = connection
+        connection = nil
+        old?.invalidate()
+    }
+
+    private func request(after revision: UInt64, session: UInt64) {
+        guard generation == session, let connection else { return }
+        let finish: (UInt64, [String: String]?, String?) -> Void = { [weak self] next, names, error in
+            guard let self else { return }
+            self.queue.async {
+                guard self.generation == session else { return }
+                guard error == nil, let names else {
+                    self.failure?(error ?? "Connection names are unavailable.")
+                    self.stop()
+                    return
+                }
+                self.update?(names)
+                self.request(after: next, session: session)
+            }
+        }
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ finish(0, nil, $0.localizedDescription) }) as? FanServiceProtocol
+        else { stop(); return }
+        proxy.networkNames(after: revision, reply: finish)
+    }
+
+    static func probe() -> Never {
+        let client = NetworkNameClient(queue: .main)
+        var received = false
+        client.update = { names in
+            received = true
+            if let data = try? JSONSerialization.data(withJSONObject: names, options: [.sortedKeys, .prettyPrinted]) {
+                print(String(decoding: data, as: UTF8.self))
+            }
+        }
+        client.failure = { fputs("\($0)\n", stderr); exit(1) }
+        client.start()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            client.stop()
+            if !received { fputs("The network name helper did not respond.\n", stderr) }
+            exit(received ? 0 : 1)
+        }
+        withExtendedLifetime(client) { dispatchMain() }
     }
 }

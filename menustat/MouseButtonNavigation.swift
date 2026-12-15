@@ -35,15 +35,17 @@ final class MouseButtonNavigation: NSObject {
         menu.addItem(statusItem)
         menu.addItem(permissionItem)
         menuItem.submenu = menu
-        menuItem.toolTip = "Safari/Finder: Back/Forward. Kitty: tabs. Safari Command-scroll: tabs."
     }
 
     func start() {
         refresh()
         let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didWakeNotification] {
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.refresh()
+                guard let self else { return }
+                if name != NSWorkspace.didActivateApplicationNotification { self.removeTap() }
+                self.refresh()
             })
         }
     }
@@ -58,15 +60,14 @@ final class MouseButtonNavigation: NSObject {
         let trusted = AXIsProcessTrusted()
         if !enabled || !trusted {
             removeTap()
-        } else if tap == nil {
+        } else if !listenerReady {
+            removeTap()
             installTap()
-        } else if let tap, !CGEvent.tapIsEnabled(tap: tap) {
-            CGEvent.tapEnable(tap: tap, enable: true)
         }
         toggleItem.state = enabled ? .on : .off
         permissionItem.isHidden = trusted
         statusItem.title = !enabled ? "Off" : !trusted ? "Needs Accessibility permission" :
-            tap == nil ? "Mouse listener unavailable — try restarting" : "Ready: button 4 ← / button 5 →"
+            !listenerReady ? "Mouse listener unavailable — try restarting" : "Ready: button 4 ← / button 5 →"
     }
 
     @objc private func toggle() {
@@ -82,6 +83,11 @@ final class MouseButtonNavigation: NSObject {
             NSWorkspace.shared.open(url)
         }
         refresh()
+    }
+
+    private var listenerReady: Bool {
+        guard let tap, let source else { return false }
+        return CFMachPortIsValid(tap) && CFRunLoopSourceIsValid(source) && CGEvent.tapIsEnabled(tap: tap)
     }
 
     private func installTap() {
@@ -107,7 +113,7 @@ final class MouseButtonNavigation: NSObject {
     }
 
     private func removeTap() {
-        if let tap {
+        if let tap, CFMachPortIsValid(tap) {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
         }
@@ -139,7 +145,8 @@ final class MouseButtonNavigation: NSObject {
             return consumedButtons.contains(button) ? nil : Unmanaged.passUnretained(event)
         }
         guard type == .otherMouseDown else { return Unmanaged.passUnretained(event) }
-        if consumedButtons.contains(button) { return nil }
+        // A disconnect can swallow mouse-up. Each new down starts a fresh click.
+        consumedButtons.remove(button)
 
         guard let app = NSWorkspace.shared.frontmostApplication else { return Unmanaged.passUnretained(event) }
         let modifiers: CGEventFlags

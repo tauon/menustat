@@ -77,6 +77,7 @@ final class MenuTrackingDelegate: AppDelegate {
 
 @main struct MenuTrackingSmoke {
     static func main() {
+        if CommandLine.arguments.contains("--network-sampler") { exit(NetProcStatsRunSampler()) }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = MenuTrackingDelegate()

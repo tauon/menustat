@@ -4,7 +4,10 @@ import Cocoa
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static func main() {
+        if CommandLine.arguments.contains("--peripheral-batteries") { PeripheralBatteryMonitor.probe(); exit(0) }
+        if CommandLine.arguments.contains("--network-sampler") { exit(NetProcStatsRunSampler()) }
         if CommandLine.arguments.contains("--fan-helper") { FanService.run() }
+        if CommandLine.arguments.contains("--network-names") { NetworkNameClient.probe() }
         if CommandLine.arguments.contains("--fan-test") { exit(FanControlProbe.run()) }
         if CommandLine.arguments.contains("--fan-register") { exit(FanController.serviceCommand(register: true)) }
         if CommandLine.arguments.contains("--fan-service-status") { exit(FanController.serviceCommand(register: false)) }
@@ -35,7 +38,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // CPUInfo and NetInfo keep mutable state between samples, so all sampling
     // runs on this single serial queue.
-    private let sampleQueue = DispatchQueue(label: "menustat.sample", qos: .utility)
+    private let sampleQueue = DispatchQueue(label: "menustat.sample", qos: .utility, autoreleaseFrequency: .workItem)
     private var updateTimer: DispatchSourceTimer?
     private var occlusionObserver: NSObjectProtocol?
 
@@ -45,19 +48,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItemVisible = true
     private var lastRenderedStatus = ""
 
-    // Per-process sampling only runs while the dropdown is open. ProcMonitor
-    // state is confined to this queue; it's .userInitiated because the user
-    // is actively looking at the menu.
-    private let procQueue = DispatchQueue(label: "menustat.proc", qos: .userInitiated)
+    // Network accounting runs continuously; CPU/GPU discovery only runs while
+    // the dropdown is open. All sampler/history state stays on this queue.
+    private let procQueue = DispatchQueue(label: "menustat.proc", qos: .utility, autoreleaseFrequency: .workItem)
     private let procMonitor = ProcMonitor()
     private let systemUsageMonitor = SystemUsageMonitor()
     private var menuIsOpen = false
     private var menuSession: UInt64 = 0
     private var menuRefreshTimer: DispatchSourceTimer?
+    private var menuStartWork: DispatchWorkItem?
 
     // Main-queue ownership only. Methods on this subscription run on
     // procQueue, using a captured instance for each menu session.
-    private var netProcStats: NetProcStats?
+    private lazy var netProcStats = NetProcStats(queue: procQueue)
+    private lazy var networkNames = NetworkNameClient(queue: procQueue)
+    private let trafficHistory = RemoteTrafficHistory()
+    private let trafficHistoryURL: URL? = {
+        // Command-line smoke checks must not overwrite the installed app's data.
+        guard Bundle.main.bundleIdentifier == "com.tauon.menustat" else { return nil }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("menustat/remote-traffic-24h.bin")
+    }()
+    private var networkMenuSession: UInt64? // procQueue only
+    private var networkRunning = false
+    private var networkRetry: DispatchWorkItem?
+    private var networkRetryDelay: TimeInterval = 1
 
     // Latest totals from the status item, written and read on the main queue.
     private var latestECoreUsage = 0
@@ -71,9 +86,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var memoryRow: MenuRowView!
     private var cpuRows: [MenuRowView] = []
     private var netRows: [MenuRowView] = []
+    private var remoteRows: [MenuRowView] = []
+    private var remoteTotalsRow: MenuRowView!
+    private var remoteUsage = RemoteTrafficHistory.Snapshot()
+    private var otherNetRow: MenuRowView!
+    private var unattributedNetRow: MenuRowView!
+    private var menuNetRates: (down: UInt64, up: UInt64)?
     private var networkRowHistory = NetworkRowHistory()
+    private var remoteHostHistory = RemoteHostHistory()
     private let fanController = FanController()
     private let mouseButtonNavigation = MouseButtonNavigation()
+    private let peripheralBatteries = PeripheralBatteryMonitor()
+    private var keyboardBatteryRow: MenuRowView!
+    private var mouseBatteryRow: MenuRowView!
+    private let mouseBatteryPermissionItem = NSMenuItem(title: "Allow Input Monitoring for Mouse Battery…", action: nil, keyEquivalent: "")
 
     // monospacedSystemFont is SF Mono on modern macOS
     private lazy var menuFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -120,8 +146,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         }
         menuItem.menu = buildStatusMenu()
+        peripheralBatteries.didUpdate = { [weak self] snapshot in self?.renderPeripheralBatteries(snapshot) }
+        peripheralBatteries.start()
+        peripheralBatteries.refresh(maxAge: 0)
         fanController.start()
         mouseButtonNavigation.start()
+        startNetworkAccounting()
 
         // A dispatch timer on the sample queue coalesces missed fires, so
         // ticks can never pile up and run concurrently.
@@ -166,9 +196,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        peripheralBatteries.stop()
         mouseButtonNavigation.stop()
         updateTimer?.cancel()
         menuDidClose(menuItem.menu ?? NSMenu())
+        procQueue.sync {
+            networkRunning = false
+            networkRetry?.cancel()
+            networkRetry = nil
+            netProcStats.stop()
+            networkNames.stop()
+            trafficHistory.checkpoint(to: trafficHistoryURL, at: Date().timeIntervalSince1970, force: true)
+        }
         if let observer = occlusionObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -197,8 +236,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // the right edge (text-layout tricks like tab stops don't survive
     // NSMenu's content sizing), and the view's height sets the exact row
     // height, much tighter than standard menu items.
-    private func addRow(to menu: NSMenu, secondary: Bool = false) -> MenuRowView {
-        let view = MenuRowView(font: menuFont, secondary: secondary)
+    private func addRow(to menu: NSMenu, secondary: Bool = false, detail: Bool = false, wideValue: Bool = false) -> MenuRowView {
+        let view = MenuRowView(font: menuFont, secondary: secondary, detail: detail, wideValue: wideValue)
         let item = NSMenuItem()
         item.view = view
         menu.addItem(item)
@@ -214,8 +253,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         netTotalsRow = addRow(to: menu)
         gpuRow = addRow(to: menu)
         memoryRow = addRow(to: menu)
-        memoryRow.toolTip = "Used / physical memory (GiB). Includes app, wired and compressed memory; excludes reclaimable cache."
-        gpuRow.toolTip = "Driver-reported utilization of the busiest GPU."
         menu.addItem(.separator())
 
         addRow(to: menu, secondary: true).nameField.stringValue = "Top CPU"
@@ -224,12 +261,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         addRow(to: menu, secondary: true).nameField.stringValue = "Top Network  (↓ down  ↑ up)"
         netRows = (0 ..< netRowCount).map { _ in addRow(to: menu) }
+        otherNetRow = addRow(to: menu)
+        unattributedNetRow = addRow(to: menu)
+        menu.addItem(.separator())
+        let remoteHeading = addRow(to: menu, secondary: true)
+        remoteHeading.nameField.stringValue = "Remote Hosts  (↓ down  ↑ up)"
+        remoteRows = (0 ..< 5).map { _ in addRow(to: menu, detail: true) }
+        remoteTotalsRow = addRow(to: menu, wideValue: true)
         menu.addItem(.separator())
 
         let buildItem = NSMenuItem(title: "Build \(buildStamp)", action: nil, keyEquivalent: "")
         buildItem.isEnabled = false
         menu.addItem(buildItem)
 
+        keyboardBatteryRow = addRow(to: menu)
+        mouseBatteryRow = addRow(to: menu)
+        mouseBatteryPermissionItem.target = self
+        mouseBatteryPermissionItem.action = #selector(allowMouseBatteryAccess)
+        menu.addItem(mouseBatteryPermissionItem)
+        renderPeripheralBatteries(peripheralBatteries.snapshot)
         menu.addItem(fanController.menuItem)
         menu.addItem(mouseButtonNavigation.menuItem)
 
@@ -270,14 +320,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                String(format: "E%5d%%  P%5d%%", latestECoreUsage, latestPCoreUsage))
         setRow(netTotalsRow, "Net",
                String(format: "↓%@  ↑%@",
-                      formatNetworkSpeed(latestNetDown), formatNetworkSpeed(latestNetUp)))
+                      formatNetworkSpeed(menuNetRates?.down ?? latestNetDown), formatNetworkSpeed(menuNetRates?.up ?? latestNetUp)))
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        peripheralBatteries.refresh(maxAge: 0)
         mouseButtonNavigation.refresh()
         fanController.refresh()
         menuIsOpen = true
         networkRowHistory.reset()
+        menuNetRates = nil
+        setRow(otherNetRow, "Other processes", "measuring…")
+        setRow(unattributedNetRow, "Unattributed / link", "measuring…")
         menuSession &+= 1
         let session = menuSession
 
@@ -290,23 +344,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        let stats = NetProcStats(queue: procQueue)
-        netProcStats = stats
+        remoteHostHistory.update([], at: ProcessInfo.processInfo.systemUptime, limit: remoteRows.count)
+        renderRemoteHosts()
+        let retainedAddresses = remoteHostHistory.visible.map(\.address)
+        let stats = netProcStats
         procQueue.async {
-            self.procMonitor.reset()
-            self.systemUsageMonitor.start()
-            if !stats.start() {
-                DispatchQueue.main.async {
-                    guard self.menuIsOpen, self.menuSession == session else { return }
-                    self.setRow(self.netRows[0], "Unavailable", "")
+            self.networkMenuSession = session
+            self.networkNames.start() // Retry after the helper was enabled/updated.
+            stats.includesDetails = true
+            let usage = self.trafficHistory.snapshot(at: Date().timeIntervalSince1970)
+            let recent = usage.hosts.values.sorted { $0.lastMinute > $1.lastMinute }.prefix(self.remoteRows.count)
+            stats.resolveNames(forAddresses: retainedAddresses.isEmpty ? recent.map(\.address) : retainedAddresses)
+            DispatchQueue.main.async {
+                guard self.menuIsOpen, self.menuSession == session else { return }
+                self.remoteUsage = usage
+                if self.remoteHostHistory.visible.isEmpty {
+                    self.remoteHostHistory.restore(recent.map {
+                        RemoteHostHistory.Row(address: $0.address, name: $0.name, bytesInPerSec: 0, bytesOutPerSec: 0)
+                    })
                 }
+                self.renderRemoteHosts()
             }
         }
+        let startWork = DispatchWorkItem { [self] in
+            self.procMonitor.reset()
+            self.systemUsageMonitor.start()
+        }
 
-        // Establish fresh baselines immediately. Rates follow on the next
-        // tick, without averaging over the time the menu was closed.
+        // Cached hosts show immediately; fleeting clicks skip CPU/GPU discovery.
+        menuStartWork = startWork
+        procQueue.asyncAfter(deadline: .now() + 0.15, execute: startWork)
+
+        // Establish fresh baselines on open. The network stream needs two
+        // seconds for its first complete rate sample.
         let timer = DispatchSource.makeTimerSource(queue: procQueue)
-        timer.schedule(deadline: .now(), repeating: 1.0, leeway: .milliseconds(50))
+        timer.schedule(deadline: .now() + 0.2, repeating: 1.0, leeway: .milliseconds(50))
         timer.setEventHandler { [weak self] in
             self?.refreshOpenMenu(stats: stats, session: session)
         }
@@ -317,16 +389,61 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuDidClose(_ menu: NSMenu) {
         menuIsOpen = false
         menuSession &+= 1
+        menuStartWork?.cancel()
+        menuStartWork = nil
         menuRefreshTimer?.cancel()
         menuRefreshTimer = nil
 
-        if let stats = netProcStats {
-            netProcStats = nil
-            procQueue.async {
-                stats.stop()
-                self.systemUsageMonitor.stop()
-            }
+        let stats = netProcStats
+        procQueue.async {
+            self.networkMenuSession = nil
+            stats.includesDetails = false
+            self.systemUsageMonitor.stop()
         }
+    }
+
+    private func startNetworkAccounting() {
+        let stats = netProcStats
+        procQueue.async { [self, stats] in
+            self.networkRunning = true
+            self.trafficHistory.restore(from: self.trafficHistoryURL, at: Date().timeIntervalSince1970)
+            stats.includesDetails = false
+            stats.sampleHandler = { [weak self] hosts, time in
+                guard let self else { return }
+                self.networkRetryDelay = 1
+                for host in hosts {
+                    self.trafficHistory.record(address: host.address, name: host.name,
+                                               down: host.sampleBytesIn, up: host.sampleBytesOut, at: time)
+                }
+                self.trafficHistory.checkpoint(to: self.trafficHistoryURL, at: time)
+            }
+            stats.nameResolvedHandler = { [weak self] address, name in
+                guard let self else { return }
+                self.trafficHistory.resolve(address: address, name: name)
+                guard let session = self.networkMenuSession else { return }
+                DispatchQueue.main.async {
+                    guard self.menuIsOpen, self.menuSession == session else { return }
+                    if self.remoteHostHistory.resolve(address: address, name: name) { self.renderRemoteHosts() }
+                }
+            }
+            stats.unexpectedExitHandler = { [weak self] in self?.scheduleNetworkRetry() }
+            self.networkNames.update = { [weak stats] names in stats?.recordObservedNames(names) }
+            self.networkNames.start()
+            if !stats.start() { self.scheduleNetworkRetry() }
+        }
+    }
+
+    // Retry only after a failure, with backoff; no watchdog polling timer.
+    private func scheduleNetworkRetry() {
+        guard networkRunning, networkRetry == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.networkRunning else { return }
+            self.networkRetry = nil
+            if !self.netProcStats.start() { self.scheduleNetworkRetry() }
+        }
+        networkRetry = work
+        procQueue.asyncAfter(deadline: .now() + networkRetryDelay, execute: work)
+        networkRetryDelay = min(networkRetryDelay * 2, 60)
     }
 
     // Runs on procQueue once a second while the menu is open.
@@ -336,17 +453,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // CPU results must not wait for an asynchronous network query.
         applyMenuUpdate(cpu: cpu, net: nil, system: system, session: session)
         stats.queryRates { [weak self] rows in
-            // runs on procQueue
-            self?.applyMenuUpdate(cpu: nil, net: rows, session: session)
+            // Skip pending/unavailable queries without resetting the link interval.
+            guard let rows = rows else { return }
+            self?.applyMenuUpdate(cpu: nil, net: rows, remote: stats.remoteRates,
+                                 linkRates: (stats.linkBytesInPerSec, stats.linkBytesOutPerSec),
+                                 usage: self?.trafficHistory.snapshot(at: Date().timeIntervalSince1970), session: session)
         }
     }
 
     private func applyMenuUpdate(cpu: [ProcCPUUsage]?, net: [NetProcRow]?,
+                                 remote: [NetRemoteRow]? = nil,
+                                 linkRates: (down: UInt64, up: UInt64)? = nil,
+                                 usage: RemoteTrafficHistory.Snapshot? = nil,
                                  system: SystemUsageMonitor.Snapshot? = nil, session: UInt64) {
         DispatchQueue.main.async {
             guard self.menuIsOpen, self.menuSession == session else { return }
+            self.peripheralBatteries.refresh()
 
-            self.updateSummaryItems()
+            if net != nil {
+                self.menuNetRates = linkRates
+                self.updateSummaryItems()
+            }
             if let system = system {
                 self.setRow(self.gpuRow, "GPU", system.gpuPercent.map { "\($0)%" } ?? "Unavailable")
                 let gib = Double(1 << 30)
@@ -373,6 +500,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
+            if let remote = remote {
+                if let usage { self.remoteUsage = usage }
+                self.remoteHostHistory.update(remote.map {
+                    RemoteHostHistory.Row(address: $0.address, name: $0.name,
+                                          bytesInPerSec: $0.bytesInPerSec, bytesOutPerSec: $0.bytesOutPerSec)
+                }, at: ProcessInfo.processInfo.systemUptime, limit: self.remoteRows.count)
+                self.renderRemoteHosts()
+            }
+
             // nil means the subscription hasn't produced a delta sample yet
             if let net = net {
                 let visible = self.networkRowHistory.update(net.map {
@@ -380,6 +516,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                           bytesInPerSec: $0.bytesInPerSec,
                                           bytesOutPerSec: $0.bytesOutPerSec)
                 }, at: ProcessInfo.processInfo.systemUptime, limit: self.netRowCount)
+                let visiblePIDs = Set(visible.map(\.pid))
+                var allRates: (down: UInt64, up: UInt64) = (0, 0)
+                var otherRates: (down: UInt64, up: UInt64) = (0, 0)
+                for row in net {
+                    allRates.down += row.bytesInPerSec
+                    allRates.up += row.bytesOutPerSec
+                    if !visiblePIDs.contains(row.pid) {
+                        otherRates.down += row.bytesInPerSec
+                        otherRates.up += row.bytesOutPerSec
+                    }
+                }
+                self.setRow(self.otherNetRow, "Other processes", self.networkRateText(otherRates.down, otherRates.up))
+                if let link = linkRates {
+                    self.setRow(self.unattributedNetRow, "Unattributed / link",
+                                self.networkRateText(link.down > allRates.down ? link.down - allRates.down : 0,
+                                                     link.up > allRates.up ? link.up - allRates.up : 0))
+                } else {
+                    self.setRow(self.unattributedNetRow, "Unattributed / link", "Unavailable")
+                }
                 for (i, row) in self.netRows.enumerated() {
                     if i < visible.count {
                         self.setRow(row, visible[i].name,
@@ -392,6 +547,57 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+    }
+
+    private func renderPeripheralBatteries(_ snapshot: PeripheralBatteryMonitor.Snapshot) {
+        mouseBatteryPermissionItem.isHidden = !snapshot.mouse.requiresInputMonitoring
+        for (row, name, reading) in [
+            (keyboardBatteryRow!, "Keychron K3 Max", snapshot.keyboard),
+            (mouseBatteryRow!, "DeathAdder V3 HyperSpeed", snapshot.mouse)
+        ] {
+            let color: NSColor = reading.percent.map { $0 <= 10 ? .systemRed : .labelColor } ?? .secondaryLabelColor
+            setRow(row, name + (reading.transport.map { " · \($0)" } ?? ""), reading.text, valueColor: color)
+            if row.toolTip != reading.detail { row.toolTip = reading.detail }
+        }
+    }
+
+    @objc private func allowMouseBatteryAccess() {
+        PeripheralBatteryMonitor.requestMouseAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+        peripheralBatteries.refresh(maxAge: 0)
+    }
+
+    private func renderRemoteHosts() {
+        let hosts = remoteHostHistory.visible
+        for (i, row) in remoteRows.enumerated() {
+            if i < hosts.count {
+                let host = hosts[i]
+                let idle = host.bytesInPerSec == 0 && host.bytesOutPerSec == 0
+                setRow(row, host.name, networkRateText(host.bytesInPerSec, host.bytesOutPerSec),
+                       valueColor: idle ? .secondaryLabelColor : .labelColor)
+                let totals = remoteUsage.hosts[host.address]?.totals ?? .init()
+                let detail = "24h \(remoteUsage.limited ? "≥ " : "")↓\(formatNetworkTotal(totals.down))  ↑\(formatNetworkTotal(totals.up))"
+                if row.detailField?.stringValue != detail { row.detailField?.stringValue = detail }
+            } else {
+                setRow(row, i == 0 ? "Waiting for remote hosts…" : "", "")
+                if row.detailField?.stringValue != "" { row.detailField?.stringValue = "" }
+            }
+        }
+        setRow(remoteTotalsRow, "All hosts · 24h", "↓\(formatNetworkTotal(remoteUsage.total.down))  ↑\(formatNetworkTotal(remoteUsage.total.up))")
+    }
+
+    private func formatNetworkTotal(_ bytes: UInt64) -> String {
+        let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+        var amount = Double(bytes)
+        var unit = 0
+        while amount >= 1024, unit < units.count - 1 { amount /= 1024; unit += 1 }
+        return unit == 0 ? "\(bytes) B" : String(format: amount >= 100 ? "%.0f %@" : amount >= 10 ? "%.1f %@" : "%.2f %@", amount, units[unit])
+    }
+
+    private func networkRateText(_ down: UInt64, _ up: UInt64) -> String {
+        String(format: "↓%@  ↑%@", formatNetworkSpeed(down), formatNetworkSpeed(up))
     }
 
     // MARK: - Status item
@@ -502,6 +708,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.latestPCoreUsage = pCoreAverageUsage
             self.latestNetDown = netStats.delta_bytes_in
             self.latestNetUp = netStats.delta_bytes_out
+            if self.menuIsOpen { self.updateSummaryItems() }
             self.menuItem.button?.attributedTitle = statusAttrString
 
             // The readout is fixed-width (monospace, constant char count).
@@ -526,25 +733,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // first open and sets a row height tighter than standard menu items.
 final class MenuRowView: NSView {
 
-    static let rowWidth: CGFloat = 340
+    static let rowWidth: CGFloat = 440
     static let rowHeight: CGFloat = 15
     static let sideInset: CGFloat = 14
-    static let nameWidth: CGFloat = 180
+    static let nameWidth: CGFloat = 280
 
     let nameField: NSTextField
     let valueField: NSTextField
+    let detailField: NSTextField?
 
-    init(font: NSFont, secondary: Bool = false) {
+    init(font: NSFont, secondary: Bool = false, detail: Bool = false, wideValue: Bool = false) {
         let textHeight = ceil(font.ascender - font.descender + font.leading)
-        let textY = (Self.rowHeight - textHeight) / 2
+        let textY = (Self.rowHeight - textHeight) / 2 + (detail ? Self.rowHeight : 0)
+        let nameWidth: CGFloat = wideValue ? 180 : Self.nameWidth
 
         nameField = NSTextField(labelWithString: "")
         nameField.frame = NSRect(x: Self.sideInset, y: textY,
-                                 width: secondary ? Self.rowWidth - 2 * Self.sideInset : Self.nameWidth,
+                                 width: secondary ? Self.rowWidth - 2 * Self.sideInset : nameWidth,
                                  height: textHeight)
         nameField.lineBreakMode = .byTruncatingTail
 
-        let valueX = Self.sideInset + Self.nameWidth
+        let valueX = Self.sideInset + nameWidth
         valueField = NSTextField(labelWithString: "")
         valueField.frame = NSRect(x: valueX, y: textY,
                                   width: Self.rowWidth - valueX - Self.sideInset,
@@ -553,7 +762,16 @@ final class MenuRowView: NSView {
         valueField.lineBreakMode = .byClipping
         valueField.isHidden = secondary
 
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.rowWidth, height: Self.rowHeight))
+        detailField = detail ? NSTextField(labelWithString: "") : nil
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.rowWidth, height: Self.rowHeight * (detail ? 2 : 1)))
+
+        if let detailField {
+            detailField.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+            detailField.textColor = .secondaryLabelColor
+            detailField.alignment = .right
+            detailField.frame = NSRect(x: Self.sideInset, y: 0, width: Self.rowWidth - 2 * Self.sideInset, height: Self.rowHeight)
+            addSubview(detailField)
+        }
 
         for field in [nameField, valueField] {
             field.font = font

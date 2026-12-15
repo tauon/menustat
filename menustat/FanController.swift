@@ -13,6 +13,7 @@ final class FanController {
     private(set) var menuItem = NSMenuItem(title: "Fan Control", action: nil, keyEquivalent: "")
     private var status: FanStatus?
     private var changing = false
+    private var refreshPending = false
     private var connected = false
     private var requestNumber = 0
 
@@ -42,18 +43,23 @@ final class FanController {
     }
 
     func refresh() {
-        guard !changing else { return }
-        if connected { send(nil) { _ in }; return }
+        // Rapid menu openings should share the hardware/service request.
+        guard !changing, !refreshPending else { return }
+        refreshPending = true
+        if connected {
+            send(nil) { [weak self] _ in self?.refreshPending = false }
+            return
+        }
         queue.async {
             let result = Result { try FanHardware(smc: SMCConnection()).status() }
             DispatchQueue.main.async {
+                self.refreshPending = false
                 guard !self.connected, !self.changing else { return }
                 switch result {
                 case .success(let status): self.status = status; self.render()
-                case .failure(let error):
+                case .failure:
                     self.status = nil
                     self.menuItem.title = "Fan Control: Unavailable"
-                    self.menuItem.toolTip = error.localizedDescription
                     self.items.forEach { $0.isEnabled = false; $0.state = .off }
                 }
             }
@@ -63,18 +69,12 @@ final class FanController {
     private func render() {
         let title = changing ? "Fan Control: Applying…" : "Fan Control: \(status?.mode?.title ?? "External")"
         if menuItem.title != title { menuItem.title = title }
-        menuItem.toolTip = status?.fans.map { fan in
-            "Fan \(fan.index + 1): \(Int(fan.actual.rounded())) RPM (\(Int(fan.minimum))–\(Int(fan.maximum)))"
-        }.joined(separator: "\n")
         for (index, item) in items.enumerated() {
             let mode = FanMode.allCases[index]
             let state: NSControl.StateValue = status?.mode == mode ? .on : .off
             if item.state != state { item.state = state }
             let enabled = !changing && status != nil
             if item.isEnabled != enabled { item.isEnabled = enabled }
-            if mode == .medium, let fans = status?.fans {
-                item.toolTip = fans.map { "Fan \($0.index + 1): \(Int((($0.minimum + $0.maximum) / 2).rounded())) RPM" }.joined(separator: "\n")
-            }
         }
     }
 
@@ -207,7 +207,9 @@ final class FanController {
     static func serviceCommand(register: Bool) -> Int32 {
         let service = SMAppService.daemon(plistName: "com.tauon.menustat.fans.plist")
         do {
-            if register, service.status == .enabled {
+            // A signature change can leave a stale launch requirement even
+            // when BTM reports that the replacement needs approval.
+            if register, service.status == .enabled || service.status == .requiresApproval {
                 let finished = DispatchSemaphore(value: 0)
                 var failure: Error?
                 service.unregister { error in failure = error; finished.signal() }
@@ -219,13 +221,13 @@ final class FanController {
             if register, service.status == .notRegistered || service.status == .notFound {
                 // Background Task Management can lag launchd's unregister
                 // completion. Wait briefly for it to accept the replacement.
-                for attempt in 0 ..< 20 {
+                for attempt in 0 ..< 40 {
                     do { try service.register(); break }
                     catch {
                         let failure = error as NSError
-                        guard attempt < 19, service.status != .requiresApproval,
+                        guard attempt < 39, service.status != .requiresApproval,
                               failure.domain == SMAppServiceErrorDomain, failure.code == 1 else { throw error }
-                        Thread.sleep(forTimeInterval: 0.25)
+                        Thread.sleep(forTimeInterval: 0.5)
                     }
                 }
             }

@@ -7,8 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		F00000000000000000000122 /* PeripheralBatteryMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000121 /* PeripheralBatteryMonitor.swift */; };
 		306B33B02234C93B00B2B68C /* NetInfo.m in Sources */ = {isa = PBXBuildFile; fileRef = 306B33AF2234C93B00B2B68C /* NetInfo.m */; };
 		306B33C32234C93B00B2B68C /* NetProcStats.m in Sources */ = {isa = PBXBuildFile; fileRef = 306B33C22234C93B00B2B68C /* NetProcStats.m */; };
+		F00000000000000000000112 /* NetHostNames.m in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000111 /* NetHostNames.m */; };
 		30F664261B28426A00C98B4D /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30F664251B28426A00C98B4D /* AppDelegate.swift */; };
 		30F664281B28426A00C98B4D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 30F664271B28426A00C98B4D /* Assets.xcassets */; };
 		30F664341B2842E400C98B4D /* CPUInfo.m in Sources */ = {isa = PBXBuildFile; fileRef = 30F664331B2842E400C98B4D /* CPUInfo.m */; };
@@ -38,10 +40,13 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		F00000000000000000000121 /* PeripheralBatteryMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeripheralBatteryMonitor.swift; sourceTree = "<group>"; };
 		306B33AE2234C93B00B2B68C /* NetInfo.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = NetInfo.h; sourceTree = SOURCE_ROOT; };
 		306B33AF2234C93B00B2B68C /* NetInfo.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = NetInfo.m; sourceTree = SOURCE_ROOT; };
 		306B33C12234C93B00B2B68C /* NetProcStats.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = NetProcStats.h; sourceTree = SOURCE_ROOT; };
 		306B33C22234C93B00B2B68C /* NetProcStats.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = NetProcStats.m; sourceTree = SOURCE_ROOT; };
+		F00000000000000000000110 /* NetHostNames.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = NetHostNames.h; sourceTree = SOURCE_ROOT; };
+		F00000000000000000000111 /* NetHostNames.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = NetHostNames.m; sourceTree = SOURCE_ROOT; };
 		30F664221B28426A00C98B4D /* menustat.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = menustat.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		30F664251B28426A00C98B4D /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		30F664271B28426A00C98B4D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -96,10 +101,13 @@
 				306B33AF2234C93B00B2B68C /* NetInfo.m */,
 				306B33C12234C93B00B2B68C /* NetProcStats.h */,
 				306B33C22234C93B00B2B68C /* NetProcStats.m */,
+				F00000000000000000000110 /* NetHostNames.h */,
+				F00000000000000000000111 /* NetHostNames.m */,
 				30F664331B2842E400C98B4D /* CPUInfo.m */,
 				30F664351B28432C00C98B4D /* CPUInfo.h */,
 				30F664251B28426A00C98B4D /* AppDelegate.swift */,
 				F00000000000000000000101 /* SystemUsageMonitor.swift */,
+				F00000000000000000000121 /* PeripheralBatteryMonitor.swift */,
 				30F664361B28433000C98B4D /* ProcMonitor.swift */,
 				30F664391B28433000C98B4D /* NetworkRowHistory.swift */,
 				F000000000000000000000F1 /* MouseButtonNavigation.swift */,
@@ -190,6 +198,7 @@
 				30F664341B2842E400C98B4D /* CPUInfo.m in Sources */,
 				30F664261B28426A00C98B4D /* AppDelegate.swift in Sources */,
 				F00000000000000000000102 /* SystemUsageMonitor.swift in Sources */,
+				F00000000000000000000122 /* PeripheralBatteryMonitor.swift in Sources */,
 				30F664371B28433000C98B4D /* ProcMonitor.swift in Sources */,
 				30F664381B28433000C98B4D /* NetworkRowHistory.swift in Sources */,
 				F000000000000000000000F2 /* MouseButtonNavigation.swift in Sources */,
@@ -199,6 +208,7 @@
 				F000000000000000000000A2 /* FanHardware.swift in Sources */,
 				306B33B02234C93B00B2B68C /* NetInfo.m in Sources */,
 				306B33C32234C93B00B2B68C /* NetProcStats.m in Sources */,
+				F00000000000000000000112 /* NetHostNames.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -361,7 +371,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
-				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "3rd Party Mac Developer Installer";
 				COMBINE_HIDPI_IMAGES = YES;
 				DEAD_CODE_STRIPPING = YES;
 				"DEVELOPMENT_TEAM[sdk=macosx*]" = A4T6ZWR25M;
